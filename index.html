@@ -260,9 +260,9 @@
 
     <!-- Firebase & Three.js System -->
     <script type="module">
-        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
-        import { getAuth, signInAnonymously, signInWithCustomToken, GoogleAuthProvider, signInWithPopup, onAuthStateChanged, signOut } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
-        import { getFirestore, doc, setDoc, onSnapshot, collection, deleteDoc } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/10.8.1/firebase-app.js";
+        import { getAuth, signInAnonymously, signInWithCustomToken, GoogleAuthProvider, signInWithPopup, onAuthStateChanged, signOut } from "https://www.gstatic.com/firebasejs/10.8.1/firebase-auth.js";
+        import { getFirestore, doc, setDoc, onSnapshot, collection, deleteDoc } from "https://www.gstatic.com/firebasejs/10.8.1/firebase-firestore.js";
 
         // ==========================================
         // 1. Setup Environment and Firebase Config
@@ -741,16 +741,18 @@
         });
 
         document.getElementById('btn-add-furn').addEventListener('click', () => {
-            if(!currentUserId) return;
+            if(!currentUserId) {
+                showToast("操作するにはログインが必要です", "error");
+                return;
+            }
             const name = document.getElementById('furn-name').value || "新しい家具";
-            const w = (parseFloat(document.getElementById('furn-w').value) || 100) / 100;
-            const h = (parseFloat(document.getElementById('furn-h').value) || 50) / 100;
-            const d = (parseFloat(document.getElementById('furn-d').value) || 200) / 100;
+            const w = Math.max(0.1, (parseFloat(document.getElementById('furn-w').value) || 100) / 100);
+            const h = Math.max(0.1, (parseFloat(document.getElementById('furn-h').value) || 50) / 100);
+            const d = Math.max(0.1, (parseFloat(document.getElementById('furn-d').value) || 200) / 100);
             const color = document.getElementById('furn-color').value || "#cccccc";
 
             const newItemRef = doc(getItemsCollectionRef());
-            const center = getRoomCenter();
-            const safePos = clampFurniturePosition(center.x, center.z, w, d, 0, center.x, center.z);
+            const safePos = findSafeSpawnPosition(w, d);
             const newItem = {
                 name, w, h, d, color,
                 x: safePos.x, y: h / 2, z: safePos.z,
@@ -762,7 +764,10 @@
                     showToast("家具を追加しました", "success");
                     document.getElementById('furn-name').value = "";
                 })
-                .catch(e => showToast("追加エラー: " + e.message, "error"));
+                .catch(e => {
+                    console.error("Add furniture error:", e);
+                    showToast("追加エラー: " + e.message, "error");
+                });
         });
 
         document.querySelectorAll('.btn-quick-add').forEach(btn => {
@@ -778,8 +783,7 @@
                 const color = btn.dataset.color;
 
                 const newItemRef = doc(getItemsCollectionRef());
-                const center = getRoomCenter();
-                const safePos = clampFurniturePosition(center.x, center.z, w, d, 0, center.x, center.z);
+                const safePos = findSafeSpawnPosition(w, d);
                 const newItem = {
                     name, w, h, d, color,
                     x: safePos.x, y: h / 2, z: safePos.z,
@@ -790,7 +794,10 @@
                     .then(() => {
                         showToast(name + " を追加しました", "success");
                     })
-                    .catch(e => showToast("追加エラー: " + e.message, "error"));
+                    .catch(e => {
+                        console.error("Quick add error:", e);
+                        showToast("追加エラー: " + e.message, "error");
+                    });
             });
         });
 
@@ -913,10 +920,11 @@
 
             window.addEventListener('resize', onWindowResize);
             
-            renderer.domElement.addEventListener('pointerdown', onPointerDown);
-            renderer.domElement.addEventListener('pointermove', onPointerMove);
-            renderer.domElement.addEventListener('pointerup', onPointerUp);
-            renderer.domElement.addEventListener('pointercancel', onPointerUp);
+            // OrbitControlsより先に家具のクリックを判定するため capture: true で登録
+            renderer.domElement.addEventListener('pointerdown', onPointerDown, { capture: true });
+            window.addEventListener('pointermove', onPointerMove);
+            window.addEventListener('pointerup', onPointerUp);
+            window.addEventListener('pointercancel', onPointerUp);
 
             animate();
         }
@@ -1046,6 +1054,42 @@
             return { x: sumX / verts.length, z: sumZ / verts.length };
         }
 
+        // L字型・コの字型でも確実に部屋の内側に家具を配置できる初期位置を探す
+        function findSafeSpawnPosition(w, d) {
+            const center = getRoomCenter();
+            if (state.room.type === 'rect') {
+                return clampFurniturePosition(center.x, center.z, w, d, 0, center.x, center.z);
+            }
+            const verts = state.room.vertices;
+            if (!verts || verts.length < 3) return { x: 0, z: 0 };
+
+            // まず重心で試す
+            if (isFurnitureInsideRoom(center.x, center.z, w, d, 0)) {
+                return center;
+            }
+
+            // 部屋のバウンディングボックス内をグリッド探索して収まる場所を見つける
+            let minX = Infinity, maxX = -Infinity, minZ = Infinity, maxZ = -Infinity;
+            verts.forEach(v => {
+                minX = Math.min(minX, v.x); maxX = Math.max(maxX, v.x);
+                minZ = Math.min(minZ, v.z); maxZ = Math.max(maxZ, v.z);
+            });
+
+            const step = 0.2;
+            let bestCenterInside = null;
+            for (let x = minX + step; x < maxX; x += step) {
+                for (let z = minZ + step; z < maxZ; z += step) {
+                    if (isFurnitureInsideRoom(x, z, w, d, 0)) {
+                        return { x, z };
+                    }
+                    if (!bestCenterInside && isPointInPolygon(x, z, verts)) {
+                        bestCenterInside = { x, z };
+                    }
+                }
+            }
+            return bestCenterInside || center;
+        }
+
         function isPointInPolygon(px, pz, vertices) {
             let inside = false;
             const eps = 1e-6;
@@ -1115,14 +1159,44 @@
                     z: Math.max(-maxZ, Math.min(maxZ, targetZ))
                 };
             } else {
+                const verts = state.room.vertices;
+                if (!verts || verts.length < 3) return { x: targetX, z: targetZ };
+
+                // 目的地が完全に部屋の内側ならそのまま移動
                 if (isFurnitureInsideRoom(targetX, targetZ, w, d, rotY)) {
                     return { x: targetX, z: targetZ };
                 }
+
+                // 壁沿いスライド（Xのみ、またはZのみ動かした場合）
                 if (isFurnitureInsideRoom(targetX, fallbackZ, w, d, rotY)) {
                     return { x: targetX, z: fallbackZ };
                 }
                 if (isFurnitureInsideRoom(fallbackX, targetZ, w, d, rotY)) {
                     return { x: fallbackX, z: targetZ };
+                }
+
+                // 現在地が内側にある場合は、壁ギリギリまで二分探索で寄せる
+                if (isFurnitureInsideRoom(fallbackX, fallbackZ, w, d, rotY)) {
+                    let lo = 0, hi = 1;
+                    let bestX = fallbackX, bestZ = fallbackZ;
+                    for (let i = 0; i < 8; i++) {
+                        const mid = (lo + hi) / 2;
+                        const mx = fallbackX + (targetX - fallbackX) * mid;
+                        const mz = fallbackZ + (targetZ - fallbackZ) * mid;
+                        if (isFurnitureInsideRoom(mx, mz, w, d, rotY)) {
+                            bestX = mx; bestZ = mz;
+                            lo = mid;
+                        } else {
+                            hi = mid;
+                        }
+                    }
+                    return { x: bestX, z: bestZ };
+                }
+
+                // 部屋の形を変更した直後などで現在地がすでに外にある場合は、
+                // 中心点が部屋の内側に入る移動を許可して動かせるようにする
+                if (isPointInPolygon(targetX, targetZ, verts)) {
+                    return { x: targetX, z: targetZ };
                 }
                 return { x: fallbackX, z: fallbackZ };
             }
@@ -1221,15 +1295,21 @@
 
             const intersects = getPointerIntersect(event);
             if (intersects.length > 0) {
+                // カメラ操作(OrbitControls)にイベントが渡らないように止める
+                event.stopPropagation();
+
                 isDragging = true;
                 draggedMesh = intersects[0].object;
                 selectItem(draggedMesh.userData.id);
 
-                // 家具のドラッグ中はカメラの回転を一時停止
                 if (controls) controls.enabled = false;
 
-                raycaster.ray.intersectPlane(intersectionPlane, dragOffset);
-                dragOffset.sub(draggedMesh.position);
+                const hitPoint = new THREE.Vector3();
+                if (raycaster.ray.intersectPlane(intersectionPlane, hitPoint)) {
+                    dragOffset.copy(hitPoint).sub(draggedMesh.position);
+                } else {
+                    dragOffset.set(0, 0, 0);
+                }
 
                 renderer.domElement.style.cursor = 'grabbing';
             } else {
